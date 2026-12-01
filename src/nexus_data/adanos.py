@@ -1,4 +1,4 @@
-"""Optional Adanos Market Sentiment API feed for crypto retail signals."""
+"""Optional Adanos Reddit crypto sentiment transport."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 from typing import Any
 from urllib.parse import quote
 
@@ -16,7 +17,7 @@ from nexus_data.symbols import base_asset
 
 @dataclass(frozen=True)
 class AdanosSentimentConfig:
-    api_base: str = "https://api.adanos.org/reddit/crypto/v1"
+    api_base: str = "https://api.adanos.com/reddit/crypto/v1"
     api_key: str | None = None
     timeout_s: float = 5.0
     total_timeout_s: float = 20.0
@@ -26,7 +27,7 @@ class AdanosSentimentConfig:
 
     @staticmethod
     def from_env() -> "AdanosSentimentConfig":
-        api_base = os.getenv("ADANOS_API_BASE") or "https://api.adanos.org/reddit/crypto/v1"
+        api_base = os.getenv("ADANOS_API_BASE") or "https://api.adanos.com/reddit/crypto/v1"
         return AdanosSentimentConfig(
             api_base=api_base.strip().rstrip("/"),
             api_key=(os.getenv("ADANOS_API_KEY") or "").strip() or None,
@@ -64,46 +65,36 @@ def _unique_base_assets(universe: list[str], limit: int) -> list[str]:
     return out
 
 
-def _as_float(payload: dict[str, Any], *names: str, default: float = 0.0) -> float:
-    for name in names:
-        value = payload.get(name)
-        if isinstance(value, (int, float)):
-            return float(value)
-    return default
+def _as_float(payload: dict[str, Any], name: str) -> float | None:
+    value = payload.get(name)
+    if type(value) in (int, float) and isfinite(value):
+        return float(value)
+    return None
 
 
-def _as_int(payload: dict[str, Any], *names: str, default: int = 0) -> int:
-    for name in names:
-        value = payload.get(name)
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return int(value)
-    return default
-
-
-def _extract_data(payload: dict[str, Any]) -> dict[str, Any]:
-    data = payload.get("data")
-    return data if isinstance(data, dict) else payload
+def _as_int(payload: dict[str, Any], name: str) -> int | None:
+    value = payload.get(name)
+    return value if type(value) is int else None
 
 
 def _normalize_row(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
-    data = _extract_data(payload)
-    sentiment = _as_float(data, "sentiment_score", "sentiment", "score")
-    bullish_pct = _as_float(data, "bullish_pct", "bullish_percentage")
-    bearish_pct = _as_float(data, "bearish_pct", "bearish_percentage")
+    if payload.get("symbol") != symbol or type(payload.get("found")) is not bool:
+        raise ValueError("Adanos response has invalid token identity or data availability")
+    bullish_pct = _as_float(payload, "bullish_pct")
+    bearish_pct = _as_float(payload, "bearish_pct")
     return {
         "symbol": symbol,
-        "found": bool(data.get("found", True)),
-        "mention_count": _as_int(data, "mentions", "mention_count", "mentionCount"),
-        "unique_posts": _as_int(data, "unique_posts", "uniquePosts"),
-        "subreddit_count": _as_int(data, "subreddit_count", "subredditCount"),
-        "total_upvotes": _as_int(data, "total_upvotes", "totalUpvotes"),
-        "sentiment_score": sentiment,
-        "buzz_score": _as_float(data, "buzz_score", "buzzScore"),
-        "bullish_ratio": bullish_pct / 100.0 if bullish_pct > 1.0 else bullish_pct,
-        "bearish_ratio": bearish_pct / 100.0 if bearish_pct > 1.0 else bearish_pct,
-        "trend": data.get("trend") if isinstance(data.get("trend"), str) else None,
+        "found": payload["found"],
+        "supported": True,
+        "mention_count": _as_int(payload, "mentions"),
+        "unique_posts": _as_int(payload, "unique_posts"),
+        "subreddit_count": _as_int(payload, "subreddit_count"),
+        "total_upvotes": _as_int(payload, "total_upvotes"),
+        "sentiment_score": _as_float(payload, "sentiment_score"),
+        "buzz_score": _as_float(payload, "buzz_score"),
+        "bullish_ratio": bullish_pct / 100.0 if bullish_pct is not None else None,
+        "bearish_ratio": bearish_pct / 100.0 if bearish_pct is not None else None,
+        "trend": payload.get("trend") if isinstance(payload.get("trend"), str) else None,
     }
 
 
@@ -122,7 +113,7 @@ def _fetch_symbol_row(
             params={"from": start.isoformat(), "to": end.isoformat()},
         )
         if resp.status_code == 404:
-            return {"symbol": symbol, "found": False, "mention_count": 0}
+            return {"symbol": symbol, "found": False, "supported": False}
         resp.raise_for_status()
         payload = resp.json()
         if not isinstance(payload, dict):
@@ -174,7 +165,7 @@ def fetch_adanos_crypto_sentiment_bundle(
         "ok": ok,
         "data": {
             "success": ok,
-            "source": "adanos",
+            "source": "adanos_reddit_crypto",
             "window": {"from": start.isoformat(), "to": end.isoformat()},
             "rows": rows,
             "partial_errors": errors,

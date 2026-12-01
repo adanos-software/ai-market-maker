@@ -4,7 +4,7 @@
 
 AIMM is designed to run **with an LLM token** — no LLM-less fallback paths.
 This eliminates the `AI_MARKET_MAKER_USE_LLM` toggle. If you have an
-`OPENAI_API_KEY` (or compatible endpoint), the system runs at full capability.
+`OPENAI_API_KEY` or an OpenAI-compatible provider key, the system runs at full capability.
 
 Three configuration layers:
 
@@ -24,46 +24,57 @@ config/policy.default.json  → trading policy (risk, sizing, rules)
 | `BINANCE_API_KEY`   | Binance API key for market data               |
 | `BINANCE_API_SECRET`| Binance API secret                            |
 | `NEXUS_API_KEY`     | Olaxbt Nexus data API key                     |
+| `AIMM_API_KEY`      | Flow control-plane API key (`x-api-key`)      |
+| `AIMM_AUTH_SECRET`  | JWT signing secret for `/auth/*`              |
+| `POSTGRES_PASSWORD` | Compose Postgres password                     |
 
-> **No LLM key → the process exits with a clear error.** No fallback, no silent
-> degradation. This is intentional — the system is an LLM-native architecture.
+`AIMM_API_KEY`, `AIMM_AUTH_SECRET`, and `POSTGRES_PASSWORD` have **no shipped default**.
+Compose Postgres listens on **5433** (not 5432). If you set your own values in `.env`, those are used on every boot. Leave them empty
+and run `python -m api.control_plane_secrets --write` (or `docker compose up`): unique
+values are written to `.secrets/` (gitignored) once and reused. All Flow HTTP
+routes except `GET /health` require `x-api-key`.
+
+Atlas Cloud can be selected without replacing the existing OpenAI variables:
+
+```bash
+ATLASCLOUD_API_KEY=your-key
+ATLASCLOUD_BASE_URL=https://api.atlascloud.ai/v1
+ATLASCLOUD_MODEL=deepseek-ai/deepseek-v4-pro
+```
+
+The `ATLAS_CLOUD_API_KEY`, `ATLAS_CLOUD_BASE_URL`, and `ATLAS_CLOUD_MODEL`
+spellings are accepted as aliases. `ATLASCLOUD_API_BASE` and
+`ATLAS_CLOUD_API_BASE` are also accepted for the endpoint. Existing `OPENAI_*`
+settings keep priority.
+
+Budget-friendly API access: https://www.atlascloud.ai/console/coding-plan
+
+> **No LLM key → desk CoT and arbitrator overlay cannot run.** Weighted math still
+> produces a decision. An LLM call without a key raises a clear error.
 
 ---
 
 ## Optional Environment Variables
 
-### Arbitrator Mode
+### Strategy / agentic settings
 
-| Variable              | Values                                     | Default                |
-|-----------------------|--------------------------------------------|------------------------|
-| `AIMM_ARBITRATOR_MODE`| `weighted_convergence` / `llm` / `legacy`  | `weighted_convergence` |
+**Not in `.env`.** Configure via `config/deploy.active.json` (see `docs/agentic-config.md`):
 
-- **weighted_convergence** (default): deterministic factor-weighted engine, no LLM cost
-- **llm**: LLM-based synthesis (uses OPENAI_API_KEY)
-- **legacy**: original Tier-0 consensus voting
+- `agents.*.weight` / `llm_enabled` / `enabled`
+- `execution.use_llm_synthesis`
+- `execution.arbitrator_llm`
+- `execution.desk_debate_llm`
+- `decision_threshold`
 
-### Agent Toggles
+Optional path only: `AIMM_DEPLOY_CONFIG_PATH` selects which deploy JSON file to load.
+
+### Safety / ops
 
 | Variable                         | Effect                                  |
 |----------------------------------|-----------------------------------------|
-| `AIMM_ORCHESTRATOR_DISABLE`      | Skip policy orchestrator node           |
-| `AIMM_TA_TIER0_DISABLE`          | Disable technical TA agent              |
 | `AIMM_RISK_GUARD_KILL_SWITCH`    | Emergency stop — blocks all trades      |
-
-
-Each agent derives its enabled/disabled state from:
-1. Hardcoded default (e.g., Whale 4.1 is disabled by default)
-2. Environment variable override
-3. Orchestrator policy override (when orchestrator is active)
-
-### Debug & Observability
-
-| Variable                  | Purpose                                      |
-|---------------------------|----------------------------------------------|
-| `AIMM_DEBUG_RISK`         | Verbose risk calculation logs                |
-| `AIMM_FLOW_INCLUDE_FULL_DEBATE` | Include full debate transcript in output |
-| `AIMM_LLM_DESK_DEBATE`    | Enable LLM desk debate (costly)              |
-| `STRATEGY_INTERVAL_SEC`   | Graph run interval (default: 180)            |
+| `STRATEGY_INTERVAL_SEC`          | Graph run interval (default: 180)       |
+| `AIMM_DEBUG_RISK`                | Verbose risk calculation logs           |
 
 ### Execution
 
@@ -98,8 +109,8 @@ desk_market_scan ── [always on]
 ├─ liquidity_order_flow ── [config weight=0 → skip]
         │
 desk_risk ── [always on]
-desk_debate ── [always on, LLM part guarded by AIMM_LLM_DESK_DEBATE]
-signal_arbitrator ── [AIMM_ARBITRATOR_MODE selects engine]
+desk_debate ── [always on; LLM part from execution.desk_debate_llm]
+signal_arbitrator ── [execution.use_llm_synthesis selects engine]
 portfolio_proposal ── [always on]
 desk_risk_guard ── [AIMM_RISK_GUARD_KILL_SWITCH]
 portfolio_execute ── [MODE controls real vs paper]
@@ -108,11 +119,11 @@ audit ── [always on]
 
 ### Enabling/disabling agents via weight config
 
-Setting an agent's weight to `0.0` effectively disables it. The remaining enabled
-weights are re-normalized automatically:
+Setting an agent's weight to `0.0`, or omitting it from deploy JSON `agents`, disables it.
+Omitted desks are skipped in the graph. Remaining enabled weights are re-normalized:
 
 ```python
-weights = {"2.1": 0.25, "2.3": 0.30, "4.2": 0.15}  # others set to 0
+weights = {"pattern_recognition_bot": 0.25, "technical_ta_engine": 0.30, "liquidity_order_flow": 0.15}
 # Normalized internally: 0.25 + 0.30 + 0.15 = 0.70 ≠ 1.0
 # Each weight scaled by 1/0.70: 0.357 + 0.429 + 0.214 = 1.0
 ```
@@ -130,22 +141,30 @@ This is useful for:
 ```
 BINANCE_API_KEY / SECRET   ← OHLCV data
 NEXUS_API_KEY              ← Nexus/Olaxbt data (news, KOL, OI, funding)
-ADANOS_API_KEY             ← Optional Adanos crypto sentiment for retail_hype_tracker
+ADANOS_API_KEY             ← Optional Adanos Reddit crypto context transport
 TWITTER_BEARER_TOKEN        ← Social sentiment (optional, experimental)
 ```
 
 ### Optional Adanos Market Sentiment
 
-Set `ADANOS_API_KEY` to enrich the Tier-0 `retail_hype_tracker` with Adanos
-crypto sentiment for the active universe. The integration calls the Adanos
-crypto Reddit sentiment endpoint, maps CCXT pairs such as `BTC/USDT` to `BTC`,
-and degrades gracefully if Adanos is unavailable or a token has no data.
+Set `ADANOS_API_KEY` to attach Reddit crypto sentiment to
+`shared_memory.nexus.endpoints.adanos_crypto_sentiment` during live or paper
+market scans. The feed maps CCXT pairs such as `BTC/USDT` to `BTC` and requests
+`/reddit/crypto/v1/token/{symbol}` with inclusive UTC `from` and `to` dates.
+Backtests do not fetch this feed.
+
+Rows keep unavailable metrics as `null`. `found: false` means no data in the
+window for a supported token. An unsupported token has `supported: false`.
+Errors remain in the endpoint block and bundle errors without stopping the scan.
+The source is `adanos_reddit_crypto`. News and Polymarket are not queried.
+This is context transport only. It does not derive FOMO, buy or sell signals,
+or change prices, orders, risk rules, or execution.
 
 | Variable               | Default                                   | Purpose                   |
 |------------------------|-------------------------------------------|---------------------------|
 | `ADANOS_API_KEY`       | unset                                     | Enables the Adanos feed   |
 | `ADANOS_DISABLE`       | `0`                                       | Set to `1` to force off   |
-| `ADANOS_API_BASE`      | `https://api.adanos.org/reddit/crypto/v1` | Override API base URL     |
+| `ADANOS_API_BASE`      | `https://api.adanos.com/reddit/crypto/v1` | Override API base URL     |
 | `ADANOS_TIMEOUT_S`     | `5`                                       | Per-request timeout       |
 | `ADANOS_TOTAL_TIMEOUT_S`| `20`                                      | Total feed time budget    |
 | `ADANOS_LOOKBACK_DAYS` | `7`                                       | Sentiment window length   |
@@ -159,7 +178,7 @@ AIMM_TA_TIER0_DISABLE      ← Technical TA
 
 ### Layer 2 — Arbitrator
 ```
-AIMM_ARBITRATOR_MODE       ← Engine selection
+deploy.active.json         ← Engine selection (use_llm_synthesis)
 ```
 
 ### Layer 3 — Execution

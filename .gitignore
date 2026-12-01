@@ -25,12 +25,6 @@ web/out/
 web/tsconfig.tsbuildinfo
 *.tsbuildinfo
 
-web-v2/.next/
-web-v2/node_modules/
-web-v2/out/
-web-v2/tsconfig.tsbuildinfo
-*.tsbuildinfo
-
 # Misc
 *.log
 .DS_Store
@@ -40,5 +34,22 @@ web-v2/tsconfig.tsbuildinfo
 .benchmarks/
 .ci_install_test/
 
-# Local OHLCV CSV cache (see backtest.ohlcv_csv_cache)
-data/ohlcv/
+# Local Data caches
+# data/ohlcv/
+# data/derivatives/
+# data/news_sentiment/
+# data/macro/
+# data/fixtures/
+data/news_sentiment/raw/
+.cache
+
+# Local output
+out/
+
+.secrets/
+
+# experimental configs
+config/experiments/
+config/grid/
+
+scripts/

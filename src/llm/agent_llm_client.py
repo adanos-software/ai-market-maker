@@ -15,6 +15,9 @@ from typing import Any
 
 from openai import OpenAI
 
+from config.llm_env import resolve_llm_config
+from llm.json_parse import parse_json_object
+
 # Lazy-loaded decision cache
 _DECISION_CACHE: Any = None
 
@@ -40,46 +43,54 @@ def _get_decision_cache() -> Any:
     return _DECISION_CACHE
 
 
-def _cache_key_for_agent(
-    agent_id: str,
-    ticker: str | None,
-    prompt_text: str,
-) -> str | None:
-    """Generate a deterministic cache key for this agent call.
+def _date_tag_from_state(state: dict[str, Any]) -> str:
+    sm = state.get("shared_memory") if isinstance(state.get("shared_memory"), dict) else {}
+    bt = sm.get("backtest") if isinstance(sm.get("backtest"), dict) else {}
+    ts = bt.get("window_last_ts_ms")
+    if ts is None:
+        ts = state.get("ts_ms")
+    try:
+        return str(int(float(ts)))
+    except (TypeError, ValueError):
+        return "na"
 
-    Returns None if caching is disabled.
-    """
-    cache = _get_decision_cache()
-    enabled_fn = cache.get("enabled")
-    if enabled_fn and not enabled_fn():
-        return None
-    raw = f"{agent_id}|{ticker or ''}|{prompt_text}"
-    return hashlib.sha256(raw.encode()).hexdigest()
+
+def _prompt_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 logger = logging.getLogger(__name__)
 
 
 _AGENT_INFO: dict[str, dict[str, str]] = {
-    "1.1": {"name": "Monetary Sentinel", "dir": "1.1_monetary_sentinel"},
-    "1.2": {"name": "News & Narrative Miner", "dir": "1.2_news_narrative_miner"},
-    "2.1": {"name": "Pattern Recognition Bot", "dir": "2.1_pattern_recognition_bot"},
-    "2.2": {"name": "Statistical Alpha Engine", "dir": "2.2_statistical_alpha_engine"},
-    "2.3": {"name": "Technical TA Engine", "dir": "2.3_technical_ta_engine"},
-    "3.1": {"name": "Retail Hype Tracker", "dir": "3.1_retail_hype_tracker"},
-    "3.2": {"name": "Pro Bias Analyst", "dir": "3.2_pro_bias_analyst"},
-    "4.1": {"name": "Whale Behavior Analyst", "dir": "4.1_whale_behavior_analyst"},
-    "4.2": {"name": "Liquidity & Order Flow", "dir": "4.2_liquidity_order_flow"},
+    "monetary_sentinel": {"name": "Monetary Sentinel", "dir": "1.1_monetary_sentinel"},
+    "news_narrative_miner": {"name": "News & Narrative Miner", "dir": "1.2_news_narrative_miner"},
+    "pattern_recognition_bot": {
+        "name": "Pattern Recognition Bot",
+        "dir": "2.1_pattern_recognition_bot",
+    },
+    "statistical_alpha_engine": {
+        "name": "Statistical Alpha Engine",
+        "dir": "2.2_statistical_alpha_engine",
+    },
+    "technical_ta_engine": {"name": "Technical TA Engine", "dir": "2.3_technical_ta_engine"},
+    "retail_hype_tracker": {"name": "Retail Hype Tracker", "dir": "3.1_retail_hype_tracker"},
+    "pro_bias_analyst": {"name": "Pro Bias Analyst", "dir": "3.2_pro_bias_analyst"},
+    "whale_behavior_analyst": {
+        "name": "Whale Behavior Analyst",
+        "dir": "4.1_whale_behavior_analyst",
+    },
+    "liquidity_order_flow": {"name": "Liquidity & Order Flow", "dir": "4.2_liquidity_order_flow"},
 }
 
 # Per-agent PascalCase schema (weight_assigner extractors read these fields).
 # Nested keys are documented inline; underscores denote nesting.
 _AGENT_OUTPUT_SCHEMA: dict[str, list[str]] = {
-    "1.1": ["macro_regime_state", "Liquidity_Score"],
-    "1.2": ["News_Impact_Score", "Event_Type"],
-    "2.1": ["Setup_Score", "pattern"],
-    "2.2": ["cross_sectional_z_score", "kalman_support", "alpha_signal"],
-    "2.3": [
+    "monetary_sentinel": ["macro_regime_state", "Liquidity_Score"],
+    "news_narrative_miner": ["News_Impact_Score", "Event_Type"],
+    "pattern_recognition_bot": ["Setup_Score", "pattern"],
+    "statistical_alpha_engine": ["cross_sectional_z_score", "kalman_support", "alpha_signal"],
+    "technical_ta_engine": [
         "ta_indicators.rsi",
         "ta_indicators.macd_hist",
         "ta_indicators.obv",
@@ -90,19 +101,23 @@ _AGENT_OUTPUT_SCHEMA: dict[str, list[str]] = {
         "ta_indicators.volume",
         "ta_indicators.pattern_rec",
     ],
-    "3.1": ["FOMO_Level", "Divergence_Warning"],
-    "3.2": ["Pro_Bias", "ETF_Trend"],
-    "4.1": ["Dump_Probability", "Sell_Pressure_Gauge"],
-    "4.2": ["Slippage_Risk_Score", "Order_Imbalance"],
+    "retail_hype_tracker": ["FOMO_Level", "Divergence_Warning"],
+    "pro_bias_analyst": ["Pro_Bias", "ETF_Trend"],
+    "whale_behavior_analyst": ["Dump_Probability", "Sell_Pressure_Gauge"],
+    "liquidity_order_flow": ["Slippage_Risk_Score", "Order_Imbalance"],
 }
 
 # Neutral defaults for every field — returned when LLM fails or omits a field.
 _NEUTRAL_CONTRACT: dict[str, dict[str, Any]] = {
-    "1.1": {"macro_regime_state": "neutral", "Liquidity_Score": 50},
-    "1.2": {"News_Impact_Score": 50, "Event_Type": "neutral"},
-    "2.1": {"Setup_Score": 50, "pattern": "none"},
-    "2.2": {"cross_sectional_z_score": 0.0, "kalman_support": 50, "alpha_signal": 0.0},
-    "2.3": {
+    "monetary_sentinel": {"macro_regime_state": "neutral", "Liquidity_Score": 50},
+    "news_narrative_miner": {"News_Impact_Score": 50, "Event_Type": "neutral"},
+    "pattern_recognition_bot": {"Setup_Score": 50, "pattern": "none"},
+    "statistical_alpha_engine": {
+        "cross_sectional_z_score": 0.0,
+        "kalman_support": 50,
+        "alpha_signal": 0.0,
+    },
+    "technical_ta_engine": {
         "ta_indicators": {
             "rsi": 50,
             "macd_hist": 0.0,
@@ -114,10 +129,10 @@ _NEUTRAL_CONTRACT: dict[str, dict[str, Any]] = {
             "pattern_rec": "none",
         }
     },
-    "3.1": {"FOMO_Level": 50, "Divergence_Warning": 50},
-    "3.2": {"Pro_Bias": 50, "ETF_Trend": 50},
-    "4.1": {"Dump_Probability": 50, "Sell_Pressure_Gauge": 50},
-    "4.2": {"Slippage_Risk_Score": 50, "Order_Imbalance": 0.0},
+    "retail_hype_tracker": {"FOMO_Level": 50, "Divergence_Warning": 50},
+    "pro_bias_analyst": {"Pro_Bias": 50, "ETF_Trend": 50},
+    "whale_behavior_analyst": {"Dump_Probability": 50, "Sell_Pressure_Gauge": 50},
+    "liquidity_order_flow": {"Slippage_Risk_Score": 50, "Order_Imbalance": 0.0},
 }
 
 _AGENTS_BASE = Path(__file__).resolve().parent.parent / "agents" / "operator"
@@ -137,16 +152,25 @@ def _init_llm() -> None:
     if _LLM_CLIENT is not None:
         return
 
-    api_key = _env("DEEPSEEK_API_KEY") or _env("OPENAI_API_KEY")
-    if not api_key:
+    llm_config = resolve_llm_config(
+        key_names=("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"),
+        base_url_names=("AIMM_LLM_BASE_URL", "OPENAI_BASE_URL"),
+        model_names=("AIMM_LLM_MODEL", "OPENAI_MODEL"),
+        default_base_url="https://api.deepseek.com/v1",
+        default_model="deepseek-chat",
+    )
+    if not llm_config.api_key:
         raise ValueError(
             "agent_llm mode requires an LLM API key. "
-            "Set DEEPSEEK_API_KEY or OPENAI_API_KEY environment variable."
+            "Set DEEPSEEK_API_KEY, OPENAI_API_KEY, or ATLASCLOUD_API_KEY."
         )
-    base_url = _env("AIMM_LLM_BASE_URL", default="https://api.deepseek.com/v1")
-    _LLM_CLIENT = OpenAI(api_key=api_key, base_url=base_url)
-    _LLM_MODEL = _env("AIMM_LLM_MODEL", default="deepseek-chat")
-    logger.info("agent_llm client initialised (model=%s, base=%s)", _LLM_MODEL, base_url)
+    _LLM_CLIENT = OpenAI(api_key=llm_config.api_key, base_url=llm_config.base_url)
+    _LLM_MODEL = llm_config.model
+    logger.info(
+        "agent_llm client initialised (model=%s, base=%s)",
+        _LLM_MODEL,
+        llm_config.base_url,
+    )
 
 
 def _get_client() -> OpenAI:
@@ -214,33 +238,104 @@ def _ohlcv_summary(ohlcv: list[Any], max_bars: int = 30) -> str:
     try:
         vols = [float(b[5]) for b in window if len(b) > 5]
         if vols:
-            lines.append(f"Avg volume: {sum(vols) / len(vols):.0f}")
+            avg_v = sum(vols) / len(vols)
+            last_v = vols[-1]
+            ratio = (last_v / avg_v) if avg_v else 0.0
+            lines.append(f"Volume: last {last_v:.0f} vs avg {avg_v:.0f} ({ratio:.2f}x)")
     except (IndexError, TypeError, ValueError):
         pass
     return "\n".join(lines)
 
 
+def _endpoint_data(endpoints: dict[str, Any], name: str) -> dict[str, Any] | None:
+    row = endpoints.get(name)
+    if not isinstance(row, dict) or not row.get("ok"):
+        return None
+    data = row.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _news_items_from_nexus(nexus: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = nexus.get("news")
+    if isinstance(raw, list):
+        return [n for n in raw if isinstance(n, dict)]
+    endpoints = nexus.get("endpoints")
+    if not isinstance(endpoints, dict):
+        return []
+    data = _endpoint_data(endpoints, "news")
+    if not data:
+        return []
+    items = data.get("news")
+    if isinstance(items, list):
+        return [n for n in items if isinstance(n, dict)]
+    return []
+
+
 def _build_nexus_context(state: dict[str, Any]) -> str:
-    """Extract Nexus bundle from shared_memory."""
+    """Extract Nexus bundle from shared_memory (live or historical endpoints)."""
     sm = state.get("shared_memory") or {}
     nexus = sm.get("nexus") or {}
     if not isinstance(nexus, dict):
         return ""
-    parts = []
-    news = nexus.get("news")
-    if isinstance(news, list) and news:
-        for n in news[:5]:
-            if isinstance(n, dict):
-                title = n.get("title", "")[:100]
-                sentiment = n.get("sentiment", "")
-                if title:
-                    parts.append(f"  - [{sentiment}] {title}")
+    parts: list[str] = []
+    endpoints = nexus.get("endpoints") if isinstance(nexus.get("endpoints"), dict) else {}
+
+    as_of = nexus.get("as_of_date")
+    if as_of:
+        parts.append(f"As-of date: {as_of} (offline historical; do not use later information)")
+
+    mo = _endpoint_data(endpoints, "market_overview") if endpoints else None
+    sent = _endpoint_data(endpoints, "sentiment") if endpoints else None
+    fng = None
+    fng_label = ""
+    if isinstance(mo, dict):
+        fng = mo.get("fear_greed_index")
+        fng_label = str(mo.get("fear_greed_label") or "")
+    if fng is None and isinstance(sent, dict):
+        fng = sent.get("fear_greed")
+        fng_label = str(sent.get("fear_greed_label") or "")
+    if fng is not None:
+        parts.append(f"Fear & Greed: {fng} {fng_label}".rstrip())
+
+    if isinstance(mo, dict):
+        macro_bits: list[str] = []
+        if mo.get("vix") is not None:
+            macro_bits.append(f"VIX {mo.get('vix')}")
+        if mo.get("effective_fed_funds_pct") is not None:
+            macro_bits.append(f"fed funds {mo.get('effective_fed_funds_pct')}%")
+        if mo.get("us_10y_yield_pct") is not None:
+            macro_bits.append(f"US10Y {mo.get('us_10y_yield_pct')}%")
+        if mo.get("trade_weighted_usd_index") is not None:
+            macro_bits.append(f"DXY {mo.get('trade_weighted_usd_index')}")
+        if mo.get("stablecoin_change_7d_pct") is not None:
+            macro_bits.append(f"stablecoin 7d {mo.get('stablecoin_change_7d_pct')}%")
+        if mo.get("all_chain_tvl_change_7d_pct") is not None:
+            macro_bits.append(f"TVL 7d {mo.get('all_chain_tvl_change_7d_pct')}%")
+        if macro_bits:
+            parts.append("Macro: " + ", ".join(macro_bits))
+
+    for n in _news_items_from_nexus(nexus)[:5]:
+        title = str(n.get("title") or "")[:120]
+        sentiment = n.get("sentiment", "")
+        if title:
+            parts.append(f"  - [{sentiment}] {title}")
+
     funding = nexus.get("funding")
+    if funding is None and endpoints:
+        oi = _endpoint_data(endpoints, "oi_top_ranking")
+        positions = None
+        if isinstance(oi, dict):
+            inner = oi.get("data") if isinstance(oi.get("data"), dict) else oi
+            if isinstance(inner, dict):
+                positions = inner.get("positions")
+        if isinstance(positions, list) and positions and isinstance(positions[0], dict):
+            funding = positions[0].get("funding_rate")
     if funding is not None:
         parts.append(f"Funding rate: {funding}")
-    oi = nexus.get("open_interest") or nexus.get("oi")
-    if oi is not None:
-        parts.append(f"Open interest: {oi}")
+
+    oi_val = nexus.get("open_interest") or nexus.get("oi")
+    if oi_val is not None:
+        parts.append(f"Open interest: {oi_val}")
     onchain = nexus.get("onchain")
     if isinstance(onchain, dict):
         for k, v in onchain.items():
@@ -393,13 +488,15 @@ def _build_agent_prompt(
         "### Critical Rules:\n"
         "- The deterministic analysis is **context only**. Do NOT copy it verbatim.\n"
         "- You must reason from the raw market data and produce your OWN assessment.\n"
-        "- Output ONLY valid JSON with these exact fields:\n"
-        "```json\n"
+        "- If Nexus Data includes Fear & Greed, funding, or headlines, treat them as "
+        "as-of facts for this bar. Extreme fear (F&G ≤ 25) is a risk-off tilt; "
+        "extreme greed (≥ 75) is a risk-on tilt. Do not ignore them for OHLCV alone.\n"
+        "- Reply with a single JSON object only. No markdown fences, no preamble, "
+        "no <think> blocks.\n"
+        "- Required fields (use these types; fill every key):\n"
         f"{schema_json}\n"
-        "```\n"
         "- Every field is required. If you have no strong opinion, use the neutral default shown above.\n"
-        '- Add a "reasoning" field (string) explaining your key signal adjustments.\n'
-        "Output ONLY the JSON on a single line or pretty-printed. No preamble, no markdown fences.\n"
+        '- Add a "reasoning" field (string, <= 400 chars) explaining your key signal adjustments.\n'
     )
 
     user = f"## Current Market Data\n{market_context}\n\nProduce your structured signal now."
@@ -409,24 +506,8 @@ def _build_agent_prompt(
 
 def _parse_llm_json(text: str | None) -> dict[str, Any]:
     """Robust JSON extraction from LLM output."""
-    if not text or not text.strip():
-        return {}
-    raw = text.strip()
-    if raw.startswith("```"):
-        idx = raw.find("\n")
-        if idx != -1:
-            raw = raw[idx:].strip()
-        if raw.endswith("```"):
-            raw = raw[:-3].strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        raw = raw[start : end + 1]
-    try:
-        obj = json.loads(raw)
-        return obj if isinstance(obj, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    parsed = parse_json_object(text or "")
+    return parsed if parsed is not None else {}
 
 
 def _fill_missing_fields(output: dict[str, Any], agent_id: str) -> dict[str, Any]:
@@ -489,6 +570,126 @@ def _error_contract(agent_id: str, error_reason: str) -> dict[str, Any]:
     return contract
 
 
+def _chat_create(
+    client: OpenAI,
+    *,
+    model_name: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "timeout": 45,
+        "extra_body": {"thinking": {"type": "disabled"}},
+    }
+    try:
+        return client.chat.completions.create(**kwargs)
+    except Exception as exc:
+        msg = str(exc).lower()
+        unknown = "unknown" in msg or "unexpected" in msg or "not supported" in msg
+        if unknown and ("thinking" in msg or "extra_body" in msg):
+            kwargs.pop("extra_body", None)
+            return client.chat.completions.create(**kwargs)
+        raise
+
+
+def _message_content(resp: Any) -> str:
+    try:
+        return resp.choices[0].message.content or ""
+    except (AttributeError, IndexError, TypeError):
+        return ""
+
+
+def complete_json(
+    *,
+    cache_id: str,
+    system: str,
+    user: str,
+    state: dict[str, Any],
+    ticker: str | None = None,
+    model: str | None = None,
+    temperature: float = 0.1,
+    max_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Cached JSON completion with thinking disabled. Empty dict on failure."""
+    try:
+        client = _get_client()
+    except ValueError as e:
+        logger.warning("agent_llm: no API key for %s: %s", cache_id, e)
+        return {}
+
+    cache = _get_decision_cache()
+    ticker_s = str(ticker or state.get("ticker") or "")
+    prompt_hash = _prompt_hash(system + "\n" + user)
+    date_tag = _date_tag_from_state(state)
+    read_fn = cache.get("read")
+    if read_fn:
+        hit = read_fn(cache_id, ticker_s, date_tag, prompt_hash)
+        if isinstance(hit, dict) and hit:
+            logger.info("agent_llm: cache HIT for %s date=%s", cache_id, date_tag)
+            out = dict(hit)
+            out["cached"] = True
+            return out
+
+    model_name = model or get_default_model()
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    try:
+        resp = _chat_create(
+            client,
+            model_name=model_name,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    except Exception as e:
+        logger.warning("agent_llm: LLM call failed for %s: %s", cache_id, e)
+        return {}
+
+    text = _message_content(resp)
+    obj = _parse_llm_json(text)
+    if not obj:
+        logger.warning(
+            "agent_llm: unparseable output for %s, retrying once snippet=%r",
+            cache_id,
+            text[:240],
+        )
+        retry_msgs = [
+            {"role": "system", "content": system + "\nReturn ONLY a JSON object. No markdown."},
+            {"role": "user", "content": user},
+        ]
+        try:
+            resp = _chat_create(
+                client,
+                model_name=model_name,
+                messages=retry_msgs,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            text = _message_content(resp)
+            obj = _parse_llm_json(text)
+        except Exception as e:
+            logger.warning("agent_llm: retry failed for %s: %s", cache_id, e)
+            obj = {}
+    if not obj:
+        logger.warning("agent_llm: unparseable output for %s after retry", cache_id)
+        return {}
+
+    write_fn = cache.get("write")
+    if write_fn:
+        try:
+            write_fn(cache_id, ticker_s, date_tag, prompt_hash, obj)
+        except Exception as e:
+            logger.debug("agent_llm: cache write failed: %s", e)
+    return obj
+
+
 def infer_agent(
     agent_id: str,
     state: dict[str, Any],
@@ -497,29 +698,15 @@ def infer_agent(
     ticker: str | None = None,
     model: str | None = None,
     temperature: float = 0.1,
-    max_tokens: int = 1024,
+    max_tokens: int = 2048,
 ) -> dict[str, Any]:
     """Run a single agent's LLM inference.
 
     **No fallback to deterministic.** If the LLM call fails, an error
     contract with neutral values is returned (source: error).
-
-    Args:
-        agent_id: Agent identifier (e.g., ``"2.3"``).
-        state: Full HedgeFundState dict.
-        deterministic_contract: Tier-0 deterministic findings —
-            used ONLY as context in the prompt. NOT a fallback output.
-        ticker: Override primary ticker (default from state).
-        model: Model override (default from ``AIMM_LLM_MODEL`` env).
-        temperature: LLM temperature.
-        max_tokens: Max output tokens.
-
-    Returns:
-        Dict with the agent's PascalCase fields + metadata.
-        ``source`` is ``"agent_llm"`` on success, ``"error"`` on failure.
     """
     try:
-        client = _get_client()
+        _get_client()
     except ValueError as e:
         raise ValueError(
             f"agent_llm mode requires an LLM API key for agent {agent_id}. "
@@ -534,63 +721,102 @@ def infer_agent(
         deterministic_contract=deterministic_contract,
         agent_id=agent_id,
     )
-
     system, user = _build_agent_prompt(agent_id, persona, skill, market_context)
-
-    # Decision cache: check before LLM call
-    cache = _get_decision_cache()
-    full_prompt = system + "\n" + user
-    ck = _cache_key_for_agent(agent_id, ticker or state.get("ticker", ""), full_prompt)
-    if ck:
-        cached = cache.get("read")
-        if cached:
-            hit = cached(agent_id, ck)
-            if hit is not None:
-                logger.info("agent_llm: cache HIT for %s (key=%s...)", agent_id, ck[:12])
-                hit["agent"] = agent_id
-                hit["agent_id"] = agent_id
-                hit["source"] = "agent_llm"
-                hit["llm_enabled"] = True
-                hit["cached"] = True
-                return _fill_missing_fields(hit, agent_id)
-
-    try:
-        resp = client.chat.completions.create(
-            model=model or get_default_model(),
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=45,
-        )
-    except Exception as e:
-        logger.warning("agent_llm: LLM call failed for %s: %s", agent_id, e)
-        return _error_contract(agent_id, f"API error: {e}")
-
-    text = resp.choices[0].message.content or ""
-    obj = _parse_llm_json(text)
+    obj = complete_json(
+        cache_id=agent_id,
+        system=system,
+        user=user,
+        state=state,
+        ticker=ticker,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
     if not obj:
-        logger.warning("agent_llm: unparseable output for %s", agent_id)
         return _error_contract(agent_id, "unparseable LLM response")
 
+    cached = bool(obj.pop("cached", False))
     result = _fill_missing_fields(obj, agent_id)
     result["agent"] = agent_id
     result["agent_id"] = agent_id
     result["label"] = _AGENT_INFO.get(agent_id, {}).get("name", agent_id)
     result["source"] = "agent_llm"
     result["llm_enabled"] = True
-
-    # Write to cache for reproducibility
-    write_fn = cache.get("write")
-    if ck and write_fn:
-        try:
-            write_fn(agent_id, ck, result)
-        except Exception as e:
-            logger.debug("agent_llm: cache write failed: %s", e)
-
+    result["cached"] = cached
     return result
+
+
+def infer_arbitrator_decision(
+    math_brief: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    ticker: str | None = None,
+) -> dict[str, Any]:
+    """LLM overlay on the weighted math decision. Empty/invalid → source error."""
+    system = (
+        "You are the signal arbitrator for an agentic crypto hedge fund.\n"
+        "Deterministic math already produced a composite, confidence, and gate result.\n"
+        "You may confirm or override the trade decision.\n"
+        'Return ONLY JSON: {"action": "BUY"|"SELL"|"HOLD", '
+        '"stance": "bullish"|"bearish"|"neutral", '
+        '"confidence": number 0-1, "reasons": [string, ...]}.'
+    )
+    user = json.dumps(
+        {
+            "ticker": ticker or state.get("ticker"),
+            "math": math_brief,
+            "desk_scores": _desk_score_brief(state),
+        },
+        default=str,
+    )
+    obj = complete_json(
+        cache_id="signal_arbitrator",
+        system=system,
+        user=user,
+        state=state,
+        ticker=ticker,
+        max_tokens=512,
+    )
+    action = str(obj.get("action") or "").upper()
+    stance = str(obj.get("stance") or "").lower()
+    if action not in ("BUY", "SELL", "HOLD"):
+        return {"source": "error"}
+    if stance not in ("bullish", "bearish", "neutral"):
+        stance = {"BUY": "bullish", "SELL": "bearish"}.get(action, "neutral")
+    try:
+        conf = max(0.0, min(0.95, float(obj.get("confidence"))))
+    except (TypeError, ValueError):
+        conf = 0.5
+    reasons = obj.get("reasons")
+    if not isinstance(reasons, list):
+        reasons = []
+    return {
+        "source": "agent_llm",
+        "action": action,
+        "stance": stance,
+        "confidence": round(conf, 4),
+        "reasons": [str(r) for r in reasons][:8],
+        "cached": bool(obj.get("cached")),
+    }
+
+
+def _desk_score_brief(state: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for c in state.get("tier0_contracts") or []:
+        if not isinstance(c, dict):
+            continue
+        aid = str(c.get("agent_id") or c.get("agent") or "")
+        if not aid:
+            continue
+        rows.append(
+            {
+                "agent": aid,
+                "composite": c.get("composite"),
+                "stance": c.get("stance"),
+                "confidence": c.get("confidence"),
+            }
+        )
+    return rows[:12]
 
 
 def check_api_key() -> str | None:
@@ -606,7 +832,9 @@ def check_api_key() -> str | None:
 
 
 __all__ = [
-    "infer_agent",
     "check_api_key",
+    "complete_json",
     "get_default_model",
+    "infer_agent",
+    "infer_arbitrator_decision",
 ]
