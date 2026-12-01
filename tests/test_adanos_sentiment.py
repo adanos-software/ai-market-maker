@@ -366,6 +366,8 @@ def test_native_scan_attaches_transport_without_changing_market_or_agent_results
     adanos_response,
     monkeypatch,
 ):
+    from llm.agent_llm_client import _build_agent_prompt, _build_market_context
+
     main, bundle, _ = native_scan
     response, calls = adanos_response
     response["json"].update(mentions=120, sentiment_score=0.4, buzz_score=32, bullish_pct=66)
@@ -382,6 +384,15 @@ def test_native_scan_attaches_transport_without_changing_market_or_agent_results
     assert nexus["per_symbol"] == bundle["per_symbol"]
     assert nexus["errors"] == ["existing endpoint error"]
     assert nexus["endpoints"]["adanos_crypto_sentiment"]["data"]["source"] == "adanos_reddit_crypto"
+    _, user = _build_agent_prompt("retail_hype_tracker", "", "", _build_market_context(enabled))
+    assert (
+        "Adanos Reddit crypto sentiment (inclusive UTC dates; trend is activity, not price):"
+        in user
+    )
+    assert '"source": "adanos_reddit_crypto"' in user
+    assert '"mention_count": 120' in user
+    assert '"unique_posts": null' in user
+    assert '"sentiment_score": 0.4' in user
     for key in enabled.keys() - {"shared_memory"}:
         assert enabled[key] == disabled[key]
     for result in (enabled, disabled):

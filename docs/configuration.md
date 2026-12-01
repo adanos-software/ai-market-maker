@@ -153,6 +153,9 @@ market scans. The feed maps CCXT pairs such as `BTC/USDT` to `BTC` and requests
 `/reddit/crypto/v1/token/{symbol}` with inclusive UTC `from` and `to` dates.
 Backtests do not fetch this feed.
 
+The existing agent prompt builder includes these rows as source-labelled Reddit
+crypto context with their UTC date window. It preserves numeric values and nulls.
+
 Rows keep unavailable metrics as `null`. `found: false` means no data in the
 window for a supported token. An unsupported token has `supported: false`.
 Errors remain in the endpoint block and bundle errors without stopping the scan.
